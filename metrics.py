@@ -57,7 +57,7 @@ def humanity(A, I, y,  cit, n_goods,  x, s = False, sparse = False):
             s_func = full
         for j,demand_civilian in s_func(A,cit,i):
 
-            if(demand_civilian == 0):
+            if demand_civilian == 0 or y[cit + j] == 0:
                continue
 
             A_input[0,cit+j] = 0

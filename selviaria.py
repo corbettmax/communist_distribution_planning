@@ -8,6 +8,7 @@ from scipy.sparse.linalg import lsmr
 from scipy.optimize import minimize_scalar
 from coeffs import get_io_approximations
 from argparse import ArgumentParser
+from citizen_population import CitizenPopulation
 
 
 def get_coeff_matrix(A, I, xtm, io_coeff_functions):
@@ -30,7 +31,8 @@ def solve_eq(X, y, io_coeff_functions, A, I, xtm):
     return x
 
 
-def solve(production_df, demand_df, ub, io_coeff_functions, citizens):
+def solve(production_df, population, ub, io_coeff_functions):
+    demand_df = population.to_dataframe()
     v, production_df = full_matrix(production_df.copy(), demand_df, 1)
     n_profiles = demand_df.values.shape[0]
 
@@ -38,7 +40,7 @@ def solve(production_df, demand_df, ub, io_coeff_functions, citizens):
     I = np.eye(A.shape[0])
     y = v[:, -1]
     X = I - A
-    y[-n_profiles:] = citizens
+    y[-n_profiles:] = population.count_vector()
 
     if (ub is None):
         x = solve_eq(X, y, io_coeff_functions, A, I, y)
@@ -68,6 +70,10 @@ def solve(production_df, demand_df, ub, io_coeff_functions, citizens):
 def generate_data(noise, csv):
     production_df = pd.read_csv("data/selviaria.csv")
     demand_df = pd.read_csv("data/selveria_profiles.csv")
+    population = CitizenPopulation.from_dataframe(
+        demand_df,
+        counts={"Profile 1": 800, "Profile 2": 500},
+    )
 
     n_production_items = 6
     n_ticks = 1000
@@ -94,7 +100,12 @@ def generate_data(noise, csv):
         for i in range(n_ticks):
             if (hu > 0.999):
                 continue
-            x, y, y_hat, hu = solve(production_df, demand_df, total_inventory, io_coeff_functions, citizens=[800, 500])
+            x, y, y_hat, hu = solve(
+                production_df,
+                population,
+                total_inventory,
+                io_coeff_functions,
+            )
 
             total_inventory[1] += x[1]
             total_inventory[0] -= x[0] * (1 - investment)

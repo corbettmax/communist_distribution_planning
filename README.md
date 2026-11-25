@@ -8,6 +8,11 @@ All the generated data for the plots is in `./plot_data`. All data required for 
 village experiment is in `./data/`. The random generated matrices are missing, but
 (a) they can be generated using `./generate_matrices.py` (b) they are 22GB. 
 
+The rows in `data/selveria_profiles.csv` define demand categories, with one demand
+vector per row. `CitizenPopulation` pairs each category's vector with its citizen
+count; add or adjust rows and the matching `counts` mapping in `selviaria.py` to
+model groups such as needy, more-needy, or less-needy citizens.
+
 
 `./selvaria.py` executes the experiments and generates the experiment for
 optimising the economy of a small alien village.
