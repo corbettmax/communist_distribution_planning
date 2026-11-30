@@ -8,6 +8,29 @@ from coeffs import get_io_approximations
 from argparse import ArgumentParser
 from citizen_population import CitizenPopulation
 
+_INITIAL_LUXURY_REQUEST_RATE = 0.0
+_LUXURY_REQUEST_RATE_STEP = 0.000001 / 100
+_RESOURCE_FEASIBILITY_TOLERANCE = 1e-10
+
+
+def _next_luxury_request_rate(current_rate, active, fulfilled):
+    if not active:
+        return current_rate
+    if not fulfilled:
+        return _INITIAL_LUXURY_REQUEST_RATE
+    return min(current_rate + _LUXURY_REQUEST_RATE_STEP, 1.0)
+
+
+def _luxury_request_fulfilled(requested, fulfilled, needs_fulfilled, active):
+    if not active:
+        return False
+    if not np.any(requested > 0):
+        return True
+    return bool(
+        needs_fulfilled
+        and np.all(fulfilled >= requested * (1 - 1e-8))
+    )
+
 
 def get_coeff_matrix(A, I, xtm, io_coeff_functions):
     if io_coeff_functions is not None:
@@ -47,18 +70,43 @@ def _solve_for_allocation(production_df, population, allocation, io_coeff_functi
     return x, A, I, y
 
 
-def plan_tick(production_df, population, ub, io_coeff_functions, luxury_wants=None):
+def plan_tick(
+    production_df,
+    population,
+    ub,
+    io_coeff_functions,
+    luxury_wants=None,
+    luxury_request_rates=None,
+):
     """Plan a tick and return production, needs fulfillment, allocations, and utilities."""
-    wants = population.validate_luxury_wants(luxury_wants)
+    desired_wants = population.validate_luxury_wants(luxury_wants)
     profile_names = list(population.demand_vectors)
+    if luxury_request_rates is None:
+        luxury_request_rates = {
+            name: _INITIAL_LUXURY_REQUEST_RATE for name in profile_names
+        }
+    if set(luxury_request_rates) != set(profile_names):
+        raise ValueError("luxury request rates must match the population profiles")
+    request_rates = {}
+    for name, rate in luxury_request_rates.items():
+        rate = float(rate)
+        if not np.isfinite(rate) or rate < 0 or rate > 1:
+            raise ValueError("luxury request rates must be between zero and one")
+        request_rates[name] = rate
     needs = np.asarray(
         [population.demand_vectors[name] for name in profile_names],
         dtype="double",
     )
-    wants_matrix = np.asarray([wants[name] for name in profile_names], dtype="double")
+    wants_matrix = np.asarray(
+        [desired_wants[name] for name in profile_names],
+        dtype="double",
+    ) * np.asarray([request_rates[name] for name in profile_names])[:, None]
     n_profiles, n_goods = needs.shape
+    counts = population.count_vector().astype(int)
+    total_workers = population.total_count
 
     if ub is None:
+        accepted_counts = counts.copy()
         allocation = needs + wants_matrix
     else:
         available = np.asarray(ub, dtype="double")
@@ -71,11 +119,21 @@ def plan_tick(production_df, population, ub, io_coeff_functions, luxury_wants=No
         ):
             raise ValueError("labor and inventory bounds must be finite and non-negative")
 
-        def solve_cached(flat_allocation):
+        def available_for_workers(worker_count):
+            worker_share = worker_count / total_workers
+            worker_available = available.copy()
+            for index, kind in enumerate(
+                production_df["Type"].tolist()[:len(available)]
+            ):
+                if isinstance(kind, str) and kind.startswith("Lb("):
+                    worker_available[index] *= worker_share
+            return worker_available
+
+        def solve_cached(flat_allocation, worker_count):
             allocation = np.asarray(flat_allocation, dtype="double").reshape(
                 n_profiles, n_goods
             )
-            key = tuple(allocation.ravel())
+            key = (tuple(allocation.ravel()), worker_count)
             if cache["key"] != key:
                 result = _solve_for_allocation(
                     production_df,
@@ -87,52 +145,113 @@ def plan_tick(production_df, population, ub, io_coeff_functions, luxury_wants=No
                 cache["result"] = result
             return cache["result"]
 
-        def resource_slack(flat_allocation):
-            x = solve_cached(flat_allocation)[0]
+        def resource_slack(flat_allocation, worker_count):
+            x = solve_cached(flat_allocation, worker_count)[0]
+            worker_available = available_for_workers(worker_count)
             return np.concatenate(
-                [x[:n_production], available - x[:len(available)]]
+                [x[:n_production], worker_available - x[:len(available)]]
             )
 
-        positive_needs = needs.ravel() > 0
-        if np.any(positive_needs):
-            cache = {"key": None, "result": None}
-            lower, upper = 0.0, 1.0
-            if np.all(resource_slack(needs.ravel()) >= -1e-8):
-                need_satisfaction = 1.0
-            else:
-                for _ in range(24):
-                    candidate = (lower + upper) / 2
-                    if np.all(resource_slack((candidate * needs).ravel()) >= -1e-8):
-                        lower = candidate
-                    else:
-                        upper = candidate
-                need_satisfaction = lower
-            allocation = need_satisfaction * needs
-        else:
-            need_satisfaction = 1.0
-            allocation = np.zeros((n_profiles, n_goods), dtype="double")
+        def allocation_for_workers(worker_counts):
+            accepted_wants = np.zeros_like(wants_matrix)
+            for index, count in enumerate(counts):
+                if count:
+                    accepted_wants[index] = (
+                        wants_matrix[index] * worker_counts[index] / count
+                    )
+            return needs + accepted_wants
 
-        if np.any(wants_matrix > 0):
-            if not np.all(resource_slack(needs.ravel()) >= -1e-8):
-                # Citizens defer luxury requests when minimum needs are still unmet.
-                wants_matrix = np.zeros_like(wants_matrix)
-            else:
-                cache = {"key": None, "result": None}
-                lower, upper = 0.0, 1.0
-                if np.all(
-                    resource_slack((needs + wants_matrix).ravel()) >= -1e-8
-                ):
-                    lower = 1.0
-                else:
-                    for _ in range(24):
-                        candidate = (lower + upper) / 2
-                        requested = needs + candidate * wants_matrix
-                        if np.all(resource_slack(requested.ravel()) >= -1e-8):
+        zero_request = np.all(wants_matrix == 0, axis=1)
+        accepted_counts = np.where(zero_request, counts, 0)
+        cache = {"key": None, "result": None}
+        needs_feasible_with_all_workers = np.all(
+            resource_slack(needs.ravel(), total_workers)
+            >= -_RESOURCE_FEASIBILITY_TOLERANCE
+        )
+
+        if needs_feasible_with_all_workers:
+            ordered_profiles = sorted(
+                (
+                    index
+                    for index in range(n_profiles)
+                    if counts[index] > 0 and not zero_request[index]
+                ),
+                key=lambda index: (float(wants_matrix[index].sum()), index),
+            )
+            for index in ordered_profiles:
+                max_count = int(counts[index])
+                lower, upper = 0, max_count
+
+                def candidate_feasible(candidate_count):
+                    candidate_counts = accepted_counts.copy()
+                    candidate_counts[index] = candidate_count
+                    requested = allocation_for_workers(candidate_counts)
+                    if np.all(
+                        resource_slack(
+                            requested.ravel(),
+                            int(candidate_counts.sum()),
+                        )
+                        >= -_RESOURCE_FEASIBILITY_TOLERANCE
+                    ):
+                        return True
+                    return False
+
+                if candidate_feasible(upper):
+                    lower = upper
+                elif candidate_feasible(0):
+                    while lower < upper:
+                        candidate = (lower + upper + 1) // 2
+                        if candidate_feasible(candidate):
                             lower = candidate
                         else:
-                            upper = candidate
-                wants_matrix *= lower
-                allocation = needs + wants_matrix
+                            upper = candidate - 1
+                else:
+                    probe = 1
+                    while probe < upper and not candidate_feasible(probe):
+                        probe = min(probe * 2, upper)
+                    if candidate_feasible(probe):
+                        lower = probe
+                        while lower < upper:
+                            candidate = (lower + upper + 1) // 2
+                            if candidate_feasible(candidate):
+                                lower = candidate
+                            else:
+                                upper = candidate - 1
+                    else:
+                        for candidate in range(1, upper):
+                            if candidate_feasible(candidate):
+                                lower = candidate
+
+                accepted_counts[index] = lower
+                if lower < max_count:
+                    break
+
+        working_count = int(accepted_counts.sum())
+        needs_feasible = np.all(
+            resource_slack(needs.ravel(), working_count)
+            >= -_RESOURCE_FEASIBILITY_TOLERANCE
+        )
+        if needs_feasible:
+            need_satisfaction = 1.0
+            allocation = allocation_for_workers(accepted_counts)
+        else:
+            accepted_counts = np.where(zero_request, counts, 0)
+            working_count = int(accepted_counts.sum())
+            lower, upper = 0.0, 1.0
+            for _ in range(24):
+                candidate = (lower + upper) / 2
+                if np.all(
+                    resource_slack(
+                        (candidate * needs).ravel(),
+                        working_count,
+                    )
+                    >= -_RESOURCE_FEASIBILITY_TOLERANCE
+                ):
+                    lower = candidate
+                else:
+                    upper = candidate
+            need_satisfaction = lower
+            allocation = need_satisfaction * needs
 
     x, A, I, y = _solve_for_allocation(
         production_df,
@@ -141,14 +260,23 @@ def plan_tick(production_df, population, ub, io_coeff_functions, luxury_wants=No
         io_coeff_functions,
     )
     if ub is not None:
-        available = np.asarray(ub, dtype="double")
-        if np.any(x[:len(available)] > available + 1e-6):
+        worker_available = available_for_workers(int(accepted_counts.sum()))
+        if np.any(
+            x[:len(worker_available)]
+            > worker_available + _RESOURCE_FEASIBILITY_TOLERANCE
+        ):
             raise RuntimeError("planner returned a plan exceeding available resources")
 
-    utilities = {
-        name: population.utility(name, allocation[index], wants[name])
-        for index, name in enumerate(profile_names)
-    }
+    utilities = {}
+    for index, name in enumerate(profile_names):
+        need_utility, _ = population.utility(
+            name,
+            allocation[index],
+            np.zeros(n_goods),
+        )
+        accepted_share = accepted_counts[index] / counts[index] if counts[index] else 0
+        luxury_utility = accepted_share * float(np.log1p(wants_matrix[index]).sum())
+        utilities[name] = (need_utility, luxury_utility)
     need_fulfillment = min(value[0] for value in utilities.values())
     X = get_coeff_matrix(A.copy(), I, x, io_coeff_functions)
     y_hat = np.array(X.dot(x), dtype="double")
@@ -160,20 +288,38 @@ def plan_tick(production_df, population, ub, io_coeff_functions, luxury_wants=No
     )
     adjusted_wants = pd.DataFrame(
         [
-            {"Name": name, **dict(zip(population.goods, wants_matrix[index]))}
+            {
+                "Name": name,
+                **dict(zip(
+                    population.goods,
+                    wants_matrix[index]
+                    if accepted_counts[index]
+                    else np.zeros(n_goods),
+                )),
+                "Workers accepted": int(accepted_counts[index]),
+                "Workers refused": int(counts[index] - accepted_counts[index]),
+            }
             for index, name in enumerate(profile_names)
         ]
     )
     return x, y, y_hat, need_fulfillment, received, utilities, adjusted_wants
 
 
-def solve(production_df, population, ub, io_coeff_functions, luxury_wants=None):
+def solve(
+    production_df,
+    population,
+    ub,
+    io_coeff_functions,
+    luxury_wants=None,
+    luxury_request_rates=None,
+):
     result = plan_tick(
         production_df,
         population,
         ub,
         io_coeff_functions,
         luxury_wants,
+        luxury_request_rates,
     )
     return result[:4]
 
@@ -241,6 +387,10 @@ def generate_data(noise, csv, n_ticks=1000):
             name: np.zeros(len(population.goods))
             for name in population.demand_vectors
         }
+        luxury_request_rates = {
+            name: _INITIAL_LUXURY_REQUEST_RATE
+            for name in population.demand_vectors
+        }
         latent_luxury_wants = {
             name: np.zeros(len(population.goods))
             for name in population.demand_vectors
@@ -282,6 +432,7 @@ def generate_data(noise, csv, n_ticks=1000):
                 total_inventory,
                 io_coeff_functions,
                 luxury_wants,
+                luxury_request_rates,
             )
 
             total_inventory[1] += x[1]
@@ -306,7 +457,8 @@ def generate_data(noise, csv, n_ticks=1000):
 
             for profile in population.demand_vectors:
                 count = population.counts[profile]
-                requested = luxury_wants[profile]
+                request_rate = luxury_request_rates[profile]
+                requested = luxury_wants[profile] * request_rate
                 needs = population.demand_vectors[profile]
                 profile_received = received.loc[
                     received["Name"] == profile, list(population.goods)
@@ -316,11 +468,12 @@ def generate_data(noise, csv, n_ticks=1000):
                     requested,
                 )
                 baseline_needs_fulfilled = utilities[profile][0] >= 1 - 1e-8
-                luxury_request_active = bool(np.any(requested > 1e-12))
-                luxury_request_fulfilled = (
-                    luxury_request_active
-                    and baseline_needs_fulfilled
-                    and np.allclose(fulfilled, requested, rtol=0, atol=1e-8)
+                luxury_request_active = bool(np.any(luxury_wants[profile] > 0))
+                luxury_request_fulfilled = _luxury_request_fulfilled(
+                    requested,
+                    fulfilled,
+                    baseline_needs_fulfilled,
+                    luxury_request_active,
                 )
                 previous_fulfillment = previous_need_fulfillment[profile]
                 fulfillment_growth = _need_fulfillment_growth(
@@ -341,6 +494,16 @@ def generate_data(noise, csv, n_ticks=1000):
                 record["luxury_request_active__{}".format(profile)] = (
                     luxury_request_active
                 )
+                record["luxury_request_rate__{}".format(profile)] = request_rate
+                next_request_rate = _next_luxury_request_rate(
+                    request_rate,
+                    luxury_request_active,
+                    luxury_request_fulfilled,
+                )
+                record["luxury_request_rate_next__{}".format(profile)] = (
+                    next_request_rate
+                )
+                luxury_request_rates[profile] = next_request_rate
                 for good_index, good in enumerate(population.goods):
                     record[
                         "baseline_need_per_citizen__{}__{}".format(profile, good)

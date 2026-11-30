@@ -12,6 +12,8 @@ from selviaria import (
     generate_data,
     _need_fulfillment_growth,
     _need_growth_threshold_met,
+    _luxury_request_fulfilled,
+    _next_luxury_request_rate,
     plan_tick,
 )
 
@@ -110,14 +112,15 @@ class CitizenPopulationTests(unittest.TestCase):
             population,
             ub=[10, 3],
             io_coeff_functions=None,
+            luxury_request_rates={"citizens": 0.01},
         )
         received = result[4].loc[0, "food"]
 
-        self.assertAlmostEqual(received, 1.5, places=5)
+        self.assertAlmostEqual(received, 1.005, places=5)
         self.assertAlmostEqual(result[3], 1)
         self.assertLess(result[0][1], 3)
 
-    def test_planner_reduces_luxury_requests_to_fit_limited_labor(self):
+    def test_planner_refuses_unaffordable_luxury_and_workers_do_not_work(self):
         population = CitizenPopulation(
             goods=["food"],
             demand_vectors={"citizens": [1]},
@@ -127,7 +130,34 @@ class CitizenPopulationTests(unittest.TestCase):
         production_df = pd.DataFrame(
             [
                 {"Type": "food", "food": 0, "Lb(food)": 0, "Output": 0},
-                {"Type": "Lb(food)", "food": 0.5, "Lb(food)": 0, "Output": 0},
+                {"Type": "Lb(food)", "food": 0.1, "Lb(food)": 0, "Output": 0},
+            ]
+        )
+
+        result = plan_tick(
+            production_df,
+            population,
+            ub=[10, 0.1005],
+            io_coeff_functions=None,
+            luxury_request_rates={"citizens": 0.01},
+        )
+
+        self.assertEqual(result[6].loc[0, "Workers accepted"], 0)
+        self.assertEqual(result[6].loc[0, "Workers refused"], 1)
+        self.assertAlmostEqual(result[6].loc[0, "food"], 0, places=5)
+        self.assertAlmostEqual(result[0][1], 0, places=5)
+
+    def test_planner_accepts_lower_luxury_requests_before_higher_ones(self):
+        population = CitizenPopulation(
+            goods=["food"],
+            demand_vectors={"low request": [0.5], "high request": [0.5]},
+            counts={"low request": 1, "high request": 1},
+            luxury_max_wants={"low request": [0.1], "high request": [200]},
+        )
+        production_df = pd.DataFrame(
+            [
+                {"Type": "food", "food": 0, "Lb(food)": 0, "Output": 0},
+                {"Type": "Lb(food)", "food": 0.1, "Lb(food)": 0, "Output": 0},
             ]
         )
 
@@ -136,37 +166,48 @@ class CitizenPopulationTests(unittest.TestCase):
             population,
             ub=[10, 0.25],
             io_coeff_functions=None,
+            luxury_wants={"low request": [0.1], "high request": [200]},
+            luxury_request_rates={"low request": 0.01, "high request": 0.01},
         )
 
-        self.assertAlmostEqual(result[4].loc[0, "food"], 0.5, places=5)
-        self.assertAlmostEqual(result[3], 0.5, places=5)
-        self.assertLessEqual(result[0][1], 0.25 + 1e-6)
-        self.assertAlmostEqual(result[6].loc[0, "food"], 0, places=5)
+        accepted = result[6].set_index("Name")
+        self.assertEqual(accepted.loc["low request", "Workers accepted"], 1)
+        self.assertEqual(accepted.loc["high request", "Workers accepted"], 0)
+        self.assertAlmostEqual(accepted.loc["low request", "food"], 0.001)
+        self.assertAlmostEqual(accepted.loc["high request", "food"], 0)
+        self.assertAlmostEqual(result[4].loc[0, "food"], 0.501)
+        self.assertAlmostEqual(result[4].loc[1, "food"], 0.5)
+        self.assertLessEqual(result[0][1], 0.2 + 1e-6)
 
-    def test_planner_scales_luxury_requests_to_available_surplus(self):
+    def test_planner_can_accept_only_some_workers_with_the_same_request(self):
         population = CitizenPopulation(
             goods=["food"],
-            demand_vectors={"citizens": [1]},
-            counts={"citizens": 1},
-            luxury_max_wants={"citizens": [1]},
+            demand_vectors={"non-requester": [0.1], "requesters": [0.1]},
+            counts={"non-requester": 1, "requesters": 2},
+            luxury_max_wants={"non-requester": [0], "requesters": [100]},
         )
         production_df = pd.DataFrame(
             [
                 {"Type": "food", "food": 0, "Lb(food)": 0, "Output": 0},
-                {"Type": "Lb(food)", "food": 0.5, "Lb(food)": 0, "Output": 0},
+                {"Type": "Lb(food)", "food": 0.01, "Lb(food)": 0, "Output": 0},
             ]
         )
 
         result = plan_tick(
             production_df,
             population,
-            ub=[10, 0.75],
+            ub=[10, 0.021],
             io_coeff_functions=None,
+            luxury_wants={"non-requester": [0], "requesters": [100]},
+            luxury_request_rates={"non-requester": 0.01, "requesters": 0.01},
         )
 
-        self.assertAlmostEqual(result[4].loc[0, "food"], 1.5, places=5)
-        self.assertAlmostEqual(result[6].loc[0, "food"], 0.5, places=5)
-        self.assertAlmostEqual(result[0][1], 0.75, places=5)
+        accepted = result[6].set_index("Name")
+        self.assertEqual(accepted.loc["requesters", "Workers accepted"], 1)
+        self.assertEqual(accepted.loc["requesters", "Workers refused"], 1)
+        self.assertAlmostEqual(accepted.loc["requesters", "food"], 1)
+        self.assertAlmostEqual(result[4].loc[1, "food"], 0.6)
+        self.assertLessEqual(result[0][1], 0.014 + 1e-6)
 
     def test_luxury_good_is_made_from_separate_industry_good(self):
         production_df = pd.read_csv("data/selviaria.csv")
@@ -228,10 +269,44 @@ class CitizenPopulationTests(unittest.TestCase):
         self.assertAlmostEqual(next_request[0], 0.01)
         self.assertEqual(direction, "increase")
 
+    def test_luxury_request_rate_increments_on_fulfillment_and_resets_on_a_miss(self):
+        initial_rate = 0
+        increment = 0.000001 / 100
+
+        self.assertAlmostEqual(_next_luxury_request_rate(initial_rate, True, True), increment)
+        self.assertAlmostEqual(_next_luxury_request_rate(increment, True, True), 2 * increment)
+        self.assertEqual(_next_luxury_request_rate(0.5, False, False), 0.5)
+        self.assertEqual(_next_luxury_request_rate(0.5, True, False), initial_rate)
+        self.assertEqual(_next_luxury_request_rate(1.0, True, True), 1.0)
+        self.assertFalse(
+            _luxury_request_fulfilled(
+                np.array([5e-10]),
+                np.array([0]),
+                needs_fulfilled=True,
+                active=True,
+            )
+        )
+        self.assertTrue(
+            _luxury_request_fulfilled(
+                np.array([5e-10]),
+                np.array([5e-10]),
+                needs_fulfilled=True,
+                active=True,
+            )
+        )
+        self.assertTrue(
+            _luxury_request_fulfilled(
+                np.array([0]),
+                np.array([0]),
+                needs_fulfilled=False,
+                active=True,
+            )
+        )
+
     def test_simulation_csv_includes_per_tick_luxury_metrics(self):
         with tempfile.TemporaryDirectory() as directory:
             output_path = os.path.join(directory, "ticks.csv")
-            generate_data(noise=False, csv=output_path, n_ticks=3)
+            generate_data(noise=False, csv=output_path, n_ticks=4)
             results = pd.read_csv(output_path)
 
         self.assertIn("luxury_requested_total__Luxury Good", results.columns)
@@ -242,6 +317,8 @@ class CitizenPopulationTests(unittest.TestCase):
         self.assertIn("luxury_threshold_met__Profile 1", results.columns)
         self.assertIn("need_fulfillment_growth__Profile 1", results.columns)
         self.assertIn("luxury_request_active__Profile 1", results.columns)
+        self.assertIn("luxury_request_rate__Profile 1", results.columns)
+        self.assertIn("luxury_request_rate_next__Profile 1", results.columns)
         self.assertTrue(
             results["luxury_fulfillment_rate__total__Luxury Good"]
             .between(0, 1)
@@ -266,7 +343,25 @@ class CitizenPopulationTests(unittest.TestCase):
             first_investment_ticks.iloc[2][
                 "luxury_requested_per_citizen__Profile 1__Luxury Good"
             ],
-            0.005,
+            0,
+        )
+        self.assertAlmostEqual(
+            first_investment_ticks.iloc[2]["luxury_request_rate__Profile 1"],
+            0,
+        )
+        self.assertAlmostEqual(
+            first_investment_ticks.iloc[2]["luxury_request_rate_next__Profile 1"],
+            0.000001 / 100,
+        )
+        self.assertAlmostEqual(
+            first_investment_ticks.iloc[3][
+                "luxury_requested_per_citizen__Profile 1__Luxury Good"
+            ],
+            0.005 * (0.000001 / 100),
+        )
+        self.assertAlmostEqual(
+            first_investment_ticks.iloc[3]["luxury_request_rate_next__Profile 1"],
+            0,
         )
 
 

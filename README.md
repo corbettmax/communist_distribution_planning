@@ -12,14 +12,23 @@ The rows in `data/selveria_profiles.csv` define minimum needs per citizen profil
 `data/selviaria_luxury_profiles.csv` defines each profile's maximum luxury wants
 per good; luxury requests use the separate `Luxury Good` product, which is produced
 from the `Luxury Industry Good` industry product. These caps default to zero until configured. On each tick, profiles may
-submit lower luxury wants but cannot alter their minimum needs. `CitizenPopulation`
+submit lower luxury wants but cannot alter their minimum needs. A submitted luxury
+want is a target amount; the planner initially requests 0% of it per tick.
+The request rate starts at 0% and increases by 0.000001 percentage points after
+each fulfilled active cycle, up to 100%; an unfulfilled active request resets it
+to 0%. A positive target is active even when its 0% installment is zero, and that
+zero installment counts as fulfilled to start the ramp. With no active target, the
+rate stays unchanged. `CitizenPopulation`
 pairs the profiles with their citizen counts and evaluates utility from actual
 receipts: minimum-needs fulfillment first, then diminishing-return luxury utility.
 The planner maximizes minimum-needs fulfillment subject to inventory and labor
-bounds. When full minimum needs cannot be met, luxury requests fall to zero; when
-minimum needs are met but the full luxury request exceeds available resources, all
-profiles' luxury requests are reduced proportionally to the largest jointly feasible
-level. The adjusted requests are returned with the tick plan.
+bounds. When full minimum needs cannot be met, luxury requests are refused. Otherwise,
+workers are considered in ascending order of the total quantity they request across
+luxury goods; the planner accepts as many lower-request workers as resources allow and
+refuses the remaining requests. Refused workers still receive minimum-needs
+allocations but do not work that tick, so labor bounds are scaled by the share of
+workers whose requests were accepted. Accepted workers' requests are not scaled.
+Accepted and refused worker counts are returned with the adjusted requests.
 
 Each investment run starts with zero luxury wants. Luxury requests are included in
 the next tick's demand only when that profile's minimum-needs fulfillment improved
