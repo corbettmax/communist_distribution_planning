@@ -6,8 +6,8 @@ import unittest
 import numpy as np
 import pandas as pd
 
-from citizen_population import CitizenPopulation
-from selviaria import (
+from planning.population import CitizenPopulation
+from experiments.run_economy import (
     _advance_luxury_wants,
     generate_data,
     _need_fulfillment_growth,
@@ -56,6 +56,101 @@ class CitizenPopulationTests(unittest.TestCase):
 
         self.assertEqual(population.total_count, 30)
         self.assertEqual(population.demand_vectors["needy"].tolist(), [2.0, 1.0])
+
+    def test_strategy_demands_can_differ_from_private_needs_by_profile(self):
+        population = CitizenPopulation(
+            goods=["food", "medicine"],
+            demand_vectors={"high-value": [1, 1], "low-value": [1, 1]},
+            counts={"high-value": 1, "low-value": 1},
+            minimum_needs={
+                "high-value": [2, 1],
+                "low-value": [1, 1],
+            },
+            utility_values={
+                "high-value": [4, 1],
+                "low-value": [1, 3],
+            },
+        )
+
+        truthful_demands = population.demands_for_strategy()
+        self.assertEqual(truthful_demands["high-value"].tolist(), [2, 1])
+        self.assertEqual(truthful_demands["low-value"].tolist(), [1, 1])
+        self.assertIsNot(
+            truthful_demands["high-value"],
+            population.demands_for_strategy()["high-value"],
+        )
+
+        strategy_demands = population.demands_for_strategy(
+            lambda profile, needs: needs * (2 if profile == "high-value" else 0.5)
+        )
+        self.assertEqual(strategy_demands["high-value"].tolist(), [4, 2])
+        self.assertEqual(strategy_demands["low-value"].tolist(), [0.5, 0.5])
+        self.assertEqual(
+            population.individual_utility("high-value", [2, 1]),
+            9,
+        )
+        self.assertEqual(
+            population.individual_utility("low-value", [1, 1]),
+            4,
+        )
+
+    def test_loads_private_needs_and_values_from_profile_dataframes(self):
+        population = CitizenPopulation.from_dataframe(
+            demand_df=pd.DataFrame(
+                [{"Name": "citizens", "food": 1, "medicine": 1}]
+            ),
+            counts={"citizens": 1},
+            minimum_needs_df=pd.DataFrame(
+                [{"Name": "citizens", "food": 2, "medicine": 1}]
+            ),
+            utility_values_df=pd.DataFrame(
+                [{"Name": "citizens", "food": 4, "medicine": 1}]
+            ),
+        )
+
+        self.assertEqual(
+            population.individual_utility("citizens", [2, 1]),
+            9,
+        )
+
+    def test_individual_utility_penalizes_any_unmet_minimum_need(self):
+        population = CitizenPopulation(
+            goods=["food", "medicine"],
+            demand_vectors={"citizens": [1, 1]},
+            counts={"citizens": 1},
+            minimum_needs={"citizens": [2, 1]},
+            utility_values={"citizens": [4, 1]},
+        )
+
+        self.assertEqual(
+            population.individual_utility("citizens", [2, 0.99]),
+            -1e9,
+        )
+        self.assertEqual(
+            population.individual_utility("citizens", [2, 1]),
+            9,
+        )
+
+    def test_tracks_cumulative_luxury_fulfillment_by_profile_and_good(self):
+        population = CitizenPopulation(
+            goods=["food", "medicine"],
+            demand_vectors={"citizens": [1, 1]},
+            counts={"citizens": 3},
+        )
+
+        population.record_luxury_fulfillment("citizens", [0.2, 0.1])
+        population.record_luxury_fulfillment("citizens", [0.1, 0.3])
+
+        np.testing.assert_allclose(
+            population.total_luxuries_fulfilled["citizens"].tolist(),
+            [0.9, 1.2],
+        )
+
+        population.reset_luxury_fulfillment_totals()
+        np.testing.assert_allclose(
+            population.total_luxuries_fulfilled["citizens"].tolist(),
+            [0.0, 0.0],
+        )
 
     def test_requires_a_count_for_each_demand_vector(self):
         with self.assertRaisesRegex(ValueError, "exactly one citizen count"):
@@ -120,7 +215,7 @@ class CitizenPopulationTests(unittest.TestCase):
         self.assertAlmostEqual(result[3], 1)
         self.assertLess(result[0][1], 3)
 
-    def test_planner_refuses_unaffordable_luxury_and_workers_do_not_work(self):
+    def test_planner_refuses_unaffordable_luxury_but_workers_continue_working(self):
         population = CitizenPopulation(
             goods=["food"],
             demand_vectors={"citizens": [1]},
@@ -144,8 +239,8 @@ class CitizenPopulationTests(unittest.TestCase):
 
         self.assertEqual(result[6].loc[0, "Workers accepted"], 0)
         self.assertEqual(result[6].loc[0, "Workers refused"], 1)
-        self.assertAlmostEqual(result[6].loc[0, "food"], 0, places=5)
-        self.assertAlmostEqual(result[0][1], 0, places=5)
+        self.assertAlmostEqual(result[4].loc[0, "food"], 1, places=5)
+        self.assertGreater(result[0][1], 0)
 
     def test_planner_accepts_lower_luxury_requests_before_higher_ones(self):
         population = CitizenPopulation(
@@ -210,7 +305,7 @@ class CitizenPopulationTests(unittest.TestCase):
         self.assertLessEqual(result[0][1], 0.014 + 1e-6)
 
     def test_luxury_good_is_made_from_separate_industry_good(self):
-        production_df = pd.read_csv("data/selviaria.csv")
+        production_df = pd.read_csv("data/village/production.csv")
 
         luxury_row = production_df.loc[
             production_df["Type"] == "Luxury Good"
@@ -312,6 +407,19 @@ class CitizenPopulationTests(unittest.TestCase):
         self.assertIn("luxury_requested_total__Luxury Good", results.columns)
         self.assertIn("luxury_fulfilled_total__Luxury Good", results.columns)
         self.assertIn("luxury_fulfillment_rate__total__Luxury Good", results.columns)
+        self.assertIn(
+            "luxury_fulfillment_rate__profile__Profile 1",
+            results.columns,
+        )
+        self.assertIn(
+            "luxury_fulfillment_rate__citizen_weighted_mean",
+            results.columns,
+        )
+        self.assertIn("luxury_fulfillment_rate__minimum_profile", results.columns)
+        self.assertIn(
+            "luxury_fulfilled_cumulative__Profile 1__Luxury Good",
+            results.columns,
+        )
         self.assertIn("wants_change_next_tick__Profile 1", results.columns)
         self.assertIn("wants_increase_ticks__Profile 2", results.columns)
         self.assertIn("luxury_threshold_met__Profile 1", results.columns)
@@ -324,6 +432,31 @@ class CitizenPopulationTests(unittest.TestCase):
             .between(0, 1)
             .all()
         )
+        for column in (
+            "luxury_fulfillment_rate__profile__Profile 1",
+            "luxury_fulfillment_rate__citizen_weighted_mean",
+            "luxury_fulfillment_rate__minimum_profile",
+        ):
+            self.assertTrue(results[column].dropna().between(0, 1).all())
+            self.assertTrue(results[column].isna().any())
+        reported_rates = results[
+            [
+                "luxury_fulfillment_rate__citizen_weighted_mean",
+                "luxury_fulfillment_rate__minimum_profile",
+            ]
+        ].dropna()
+        self.assertTrue(
+            (
+                reported_rates["luxury_fulfillment_rate__citizen_weighted_mean"]
+                >= reported_rates["luxury_fulfillment_rate__minimum_profile"]
+            ).all()
+        )
+        for _, run in results.groupby("investment"):
+            run = run.sort_values("tick")
+            np.testing.assert_allclose(
+                run["luxury_fulfilled_cumulative__Profile 1__Luxury Good"],
+                run["luxury_fulfilled_total__Profile 1__Luxury Good"].cumsum(),
+            )
         first_investment_ticks = results[results["investment"] == 0.51].sort_values(
             "tick"
         )
