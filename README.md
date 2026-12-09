@@ -43,6 +43,37 @@ It also tracks cumulative fulfilled luxury quantities per profile and good in
 `total_luxuries_fulfilled`; these totals reset between independent investment runs.
 The simulation CSV records these running totals, and `plot_luxury_allocation.py`
 plots them by profile.
+
+For a 20-class strategy fixture, `data/village/strategy_profiles.csv` defines the
+per-tick baseline needs, `strategy_utility_values.csv` gives each class's private
+per-good utility weights, and `strategy_luxury_profiles.csv` sets luxury caps. Load
+them with `CitizenPopulation.from_dataframe`, passing the latter two as
+`utility_values_df` and `luxury_max_wants_df` and a count for every class; the
+default unmet-needs utility is `-1e9`. The fixture is synthetic and uses equal
+class counts as a straightforward starting point.
+
+```python
+import pandas as pd
+from planning.population import CitizenPopulation
+
+profiles = pd.read_csv("data/village/strategy_profiles.csv")
+population = CitizenPopulation.from_dataframe(
+    profiles,
+    counts={name: 1 for name in profiles["Name"]},
+    utility_values_df=pd.read_csv("data/village/strategy_utility_values.csv"),
+    luxury_max_wants_df=pd.read_csv("data/village/strategy_luxury_profiles.csv"),
+    unmet_needs_utility=-1e9,
+)
+```
+
+Important: these private utility weights currently affect
+`individual_utility`, not the allocation objective in `plan_tick`. Likewise,
+`demands_for_strategy` returns validated strategy demands, but `plan_tick` still
+plans from `demand_vectors`. To compare strategic reports through the planner,
+the experiment must explicitly apply each strategy's returned demand vector (and
+score allocations with `individual_utility`); otherwise strategy comparisons
+won't change allocations or measure the private utility vectors.
+
 The planner maximizes minimum-needs fulfillment subject to inventory and labor
 bounds. When full minimum needs cannot be met, luxury requests are refused. Otherwise,
 workers are considered in ascending order of the total quantity they request across

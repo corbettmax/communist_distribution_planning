@@ -214,140 +214,6 @@ def _resource_slack(flat_allocation, worker_count, context):
     )
 
 
-def _allocation_for_workers(worker_counts, wants_matrix, counts, needs):
-    accepted_wants = np.zeros_like(wants_matrix)
-    for index, count in enumerate(counts):
-        if count:
-            accepted_wants[index] = wants_matrix[index] * worker_counts[index] / count
-    return needs + accepted_wants
-
-
-def _candidate_feasible(
-    candidate_count,
-    profile_index,
-    accepted_counts,
-    counts,
-    wants_matrix,
-    needs,
-    total_workers,
-    context,
-):
-    candidate_counts = accepted_counts.copy()
-    candidate_counts[profile_index] = candidate_count
-    requested = _allocation_for_workers(candidate_counts, wants_matrix, counts, needs)
-    return bool(
-        np.all(
-            _resource_slack(requested.ravel(), total_workers, context)
-            >= -_RESOURCE_FEASIBILITY_TOLERANCE
-        )
-    )
-
-
-def _max_feasible_worker_count(
-    profile_index,
-    max_count,
-    accepted_counts,
-    counts,
-    wants_matrix,
-    needs,
-    total_workers,
-    context,
-):
-    lower, upper = 0, max_count
-
-    if _candidate_feasible(
-        upper,
-        profile_index,
-        accepted_counts,
-        counts,
-        wants_matrix,
-        needs,
-        total_workers,
-        context,
-    ):
-        return upper
-    if _candidate_feasible(
-        0,
-        profile_index,
-        accepted_counts,
-        counts,
-        wants_matrix,
-        needs,
-        total_workers,
-        context,
-    ):
-        while lower < upper:
-            candidate = (lower + upper + 1) // 2
-            if _candidate_feasible(
-                candidate,
-                profile_index,
-                accepted_counts,
-                counts,
-                wants_matrix,
-                needs,
-                total_workers,
-                context,
-            ):
-                lower = candidate
-            else:
-                upper = candidate - 1
-        return lower
-
-    probe = 1
-    while probe < upper and not _candidate_feasible(
-        probe,
-        profile_index,
-        accepted_counts,
-        counts,
-        wants_matrix,
-        needs,
-        total_workers,
-        context,
-    ):
-        probe = min(probe * 2, upper)
-    if _candidate_feasible(
-        probe,
-        profile_index,
-        accepted_counts,
-        counts,
-        wants_matrix,
-        needs,
-        total_workers,
-        context,
-    ):
-        lower = probe
-        while lower < upper:
-            candidate = (lower + upper + 1) // 2
-            if _candidate_feasible(
-                candidate,
-                profile_index,
-                accepted_counts,
-                counts,
-                wants_matrix,
-                needs,
-                total_workers,
-                context,
-            ):
-                lower = candidate
-            else:
-                upper = candidate - 1
-        return lower
-
-    for candidate in range(1, upper):
-        if _candidate_feasible(
-            candidate,
-            profile_index,
-            accepted_counts,
-            counts,
-            wants_matrix,
-            needs,
-            total_workers,
-            context,
-        ):
-            lower = candidate
-    return lower
-
-
 def plan_tick(
     production_df,
     population,
@@ -379,13 +245,13 @@ def plan_tick(
         [desired_wants[name] for name in profile_names],
         dtype="double",
     ) * np.asarray([request_rates[name] for name in profile_names])[:, None]
-    n_profiles, n_goods = needs.shape
+    demand = needs + wants_matrix
+    n_profiles, n_goods = demand.shape
     counts = population.count_vector().astype(int)
     total_workers = population.total_count
 
     if ub is None:
-        accepted_counts = counts.copy()
-        allocation = needs + wants_matrix
+        allocation = demand
     else:
         available = np.asarray(ub, dtype="double")
         n_production = len(production_df)
@@ -408,58 +274,20 @@ def plan_tick(
             "production_df": production_df,
             "total_workers": total_workers,
         }
-        zero_request = np.all(wants_matrix == 0, axis=1)
-        accepted_counts = np.where(zero_request, counts, 0)
-        needs_feasible_with_all_workers = np.all(
-            _resource_slack(needs.ravel(), total_workers, context)
+        demand_feasible = np.all(
+            _resource_slack(demand.ravel(), total_workers, context)
             >= -_RESOURCE_FEASIBILITY_TOLERANCE
         )
-
-        if needs_feasible_with_all_workers:
-            ordered_profiles = sorted(
-                (
-                    index
-                    for index in range(n_profiles)
-                    if counts[index] > 0 and not zero_request[index]
-                ),
-                key=lambda index: (float(wants_matrix[index].sum()), index),
-            )
-            for index in ordered_profiles:
-                max_count = int(counts[index])
-                accepted_counts[index] = _max_feasible_worker_count(
-                    index,
-                    max_count,
-                    accepted_counts,
-                    counts,
-                    wants_matrix,
-                    needs,
-                    total_workers,
-                    context,
-                )
-                if accepted_counts[index] < max_count:
-                    break
-
-        working_count = total_workers
-        needs_feasible = np.all(
-            _resource_slack(needs.ravel(), working_count, context)
-            >= -_RESOURCE_FEASIBILITY_TOLERANCE
-        )
-        if needs_feasible:
-            allocation = _allocation_for_workers(
-                accepted_counts,
-                wants_matrix,
-                counts,
-                needs,
-            )
+        if demand_feasible:
+            allocation = demand
         else:
-            accepted_counts = np.where(zero_request, counts, 0)
             lower, upper = 0.0, 1.0
             for _ in range(24):
                 candidate = (lower + upper) / 2
                 if np.all(
                     _resource_slack(
-                        (candidate * needs).ravel(),
-                        working_count,
+                        (candidate * demand).ravel(),
+                        total_workers,
                         context,
                     )
                     >= -_RESOURCE_FEASIBILITY_TOLERANCE
@@ -467,7 +295,7 @@ def plan_tick(
                     lower = candidate
                 else:
                     upper = candidate
-            allocation = lower * needs
+            allocation = lower * demand
 
     x, A, I, y = _solve_for_allocation(
         production_df,
@@ -490,14 +318,11 @@ def plan_tick(
 
     utilities = {}
     for index, name in enumerate(profile_names):
-        need_utility, _ = population.utility(
+        utilities[name] = population.utility(
             name,
             allocation[index],
-            np.zeros(n_goods),
+            wants_matrix[index],
         )
-        accepted_share = accepted_counts[index] / counts[index] if counts[index] else 0
-        luxury_utility = accepted_share * float(np.log1p(wants_matrix[index]).sum())
-        utilities[name] = (need_utility, luxury_utility)
     need_fulfillment = min(value[0] for value in utilities.values())
     X = get_coeff_matrix(A.copy(), I, x, io_coeff_functions)
     y_hat = np.array(X.dot(x), dtype="double")
@@ -514,13 +339,11 @@ def plan_tick(
                 **dict(
                     zip(
                         population.goods,
-                        wants_matrix[index]
-                        if accepted_counts[index]
-                        else np.zeros(n_goods),
+                        wants_matrix[index],
                     )
                 ),
-                "Workers accepted": int(accepted_counts[index]),
-                "Workers refused": int(counts[index] - accepted_counts[index]),
+                "Workers accepted": int(counts[index]),
+                "Workers refused": 0,
             }
             for index, name in enumerate(profile_names)
         ]

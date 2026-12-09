@@ -99,7 +99,14 @@ def generate_data(noise, csv, n_ticks=1000):
                 luxury_request_rates,
             )
 
-            total_inventory[2] += x[2]
+            luxury_consumed = sum( received.loc[received["Name"] == profile, "Luxury Good"].iloc[0]
+                * population.counts[profile]
+                for profile in population.demand_vectors)
+
+            
+            total_inventory[production_names.index("Luxury Good")] += (x[production_names.index("Luxury Good")] - luxury_consumed)
+            luxury_industry_per_luxury_good = float(production_df.loc[production_df["Type"] == "Luxury Good","Luxury Industry Good",].iloc[0])
+            total_inventory[production_names.index("Luxury Industry Good")] += (x[production_names.index("Luxury Industry Good")] - luxury_industry_per_luxury_good* x[production_names.index("Luxury Good")])
             total_inventory[1] += x[1]
             total_inventory[0] -= x[0] * (1 - investment)
             total_inventory[0] += x[0] * investment

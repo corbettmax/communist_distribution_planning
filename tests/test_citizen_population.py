@@ -188,7 +188,7 @@ class CitizenPopulationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exceed the profile limit"):
             population.validate_luxury_wants({"citizens": [0.6]})
 
-    def test_planner_satisfies_needs_before_luxury_and_may_leave_labor_unused(self):
+    def test_planner_plans_luxury_demand_alongside_minimum_needs(self):
         population = CitizenPopulation(
             goods=["food"],
             demand_vectors={"citizens": [1]},
@@ -215,7 +215,7 @@ class CitizenPopulationTests(unittest.TestCase):
         self.assertAlmostEqual(result[3], 1)
         self.assertLess(result[0][1], 3)
 
-    def test_planner_refuses_unaffordable_luxury_but_workers_continue_working(self):
+    def test_planner_scales_luxury_and_minimum_demand_together_when_short(self):
         population = CitizenPopulation(
             goods=["food"],
             demand_vectors={"citizens": [1]},
@@ -237,12 +237,13 @@ class CitizenPopulationTests(unittest.TestCase):
             luxury_request_rates={"citizens": 0.01},
         )
 
-        self.assertEqual(result[6].loc[0, "Workers accepted"], 0)
-        self.assertEqual(result[6].loc[0, "Workers refused"], 1)
-        self.assertAlmostEqual(result[4].loc[0, "food"], 1, places=5)
+        self.assertEqual(result[6].loc[0, "Workers accepted"], 1)
+        self.assertEqual(result[6].loc[0, "Workers refused"], 0)
+        self.assertGreater(result[4].loc[0, "food"], 1)
+        self.assertLess(result[4].loc[0, "food"], 1.01)
         self.assertGreater(result[0][1], 0)
 
-    def test_planner_accepts_lower_luxury_requests_before_higher_ones(self):
+    def test_planner_scales_all_profiles_demand_equally_when_short(self):
         population = CitizenPopulation(
             goods=["food"],
             demand_vectors={"low request": [0.5], "high request": [0.5]},
@@ -265,16 +266,18 @@ class CitizenPopulationTests(unittest.TestCase):
             luxury_request_rates={"low request": 0.01, "high request": 0.01},
         )
 
+        received = result[4].set_index("Name")
+        self.assertAlmostEqual(
+            received.loc["low request", "food"] / 0.501,
+            received.loc["high request", "food"] / 2.5,
+        )
         accepted = result[6].set_index("Name")
         self.assertEqual(accepted.loc["low request", "Workers accepted"], 1)
-        self.assertEqual(accepted.loc["high request", "Workers accepted"], 0)
-        self.assertAlmostEqual(accepted.loc["low request", "food"], 0.001)
-        self.assertAlmostEqual(accepted.loc["high request", "food"], 0)
-        self.assertAlmostEqual(result[4].loc[0, "food"], 0.501)
-        self.assertAlmostEqual(result[4].loc[1, "food"], 0.5)
-        self.assertLessEqual(result[0][1], 0.2 + 1e-6)
+        self.assertEqual(accepted.loc["high request", "Workers accepted"], 1)
+        self.assertEqual(accepted["Workers refused"].sum(), 0)
+        self.assertLessEqual(result[0][1], 0.25 + 1e-6)
 
-    def test_planner_can_accept_only_some_workers_with_the_same_request(self):
+    def test_planner_scales_minimum_and_luxury_demand_with_same_priority(self):
         population = CitizenPopulation(
             goods=["food"],
             demand_vectors={"non-requester": [0.1], "requesters": [0.1]},
@@ -298,11 +301,15 @@ class CitizenPopulationTests(unittest.TestCase):
         )
 
         accepted = result[6].set_index("Name")
-        self.assertEqual(accepted.loc["requesters", "Workers accepted"], 1)
-        self.assertEqual(accepted.loc["requesters", "Workers refused"], 1)
-        self.assertAlmostEqual(accepted.loc["requesters", "food"], 1)
-        self.assertAlmostEqual(result[4].loc[1, "food"], 0.6)
-        self.assertLessEqual(result[0][1], 0.014 + 1e-6)
+        received = result[4].set_index("Name")
+        self.assertEqual(accepted.loc["requesters", "Workers accepted"], 2)
+        self.assertEqual(accepted.loc["requesters", "Workers refused"], 0)
+        self.assertEqual(accepted.loc["non-requester", "Workers accepted"], 1)
+        self.assertAlmostEqual(
+            received.loc["requesters", "food"] / 1.1,
+            received.loc["non-requester", "food"] / 0.1,
+        )
+        self.assertLessEqual(result[0][1], 0.021 + 1e-6)
 
     def test_luxury_good_is_made_from_separate_industry_good(self):
         production_df = pd.read_csv("data/village/production.csv")
