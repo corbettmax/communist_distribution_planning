@@ -18,7 +18,7 @@ class CitizenPopulation:
         luxury_max_wants: Optional[Mapping[str, Sequence[float]]] = None,
         minimum_needs: Optional[Mapping[str, Sequence[float]]] = None,
         utility_values: Optional[Mapping[str, Sequence[float]]] = None,
-        unmet_needs_utility: float = -1e9,
+        unmet_needs_utility: float = -1.0,
     ):
         self.goods = tuple(goods)
         if not self.goods or len(set(self.goods)) != len(self.goods):
@@ -145,7 +145,7 @@ class CitizenPopulation:
         luxury_max_wants_df: Optional[pd.DataFrame] = None,
         minimum_needs_df: Optional[pd.DataFrame] = None,
         utility_values_df: Optional[pd.DataFrame] = None,
-        unmet_needs_utility: float = -1e9,
+        unmet_needs_utility: float = -1.0,
     ):
         if "Name" not in demand_df.columns:
             raise ValueError("demand data must include a 'Name' column")

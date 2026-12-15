@@ -2,10 +2,10 @@ Type,Raw Good,Industrial Good,Raw Good B,Luxury Good,Luxury Industry Good,Lb(Raw
 Raw Good,0.001,0.07,1,0,0,0,0,0,0,0,0
 Industrial Good,0.5,0,0,0,0,0,0,0,0,0,0
 Raw Good B,0,0,0,0,0,0,0,0,0,0,0
-Luxury Good,0,0,0,0,0.5,0,0,0,0.012,0,0
-Luxury Industry Good,0,0,0,0,0,0,0,0,0,0.001,0
+Luxury Good,0,0,0,0,0.5,0,0,0,0,0,0
+Luxury Industry Good,0,0,0,0,0,0,0,0,0,0,0
 Lb(Raw Good),0.001,0,0,0,0,0,0,0,0,0,0
 Lb(Industrial Good),0,0.012,0,0,0,0,0,0,0,0,0
 Lb(Raw Good B),0,0,0.001,0,0,0,0,0,0,0,0
-Lb(Luxury Good),0,0,0,0,0,0,0,0,0,0,0
-Lb(Luxury Industry Good),0,0,0,0,0,0,0,0,0,0,0
+Lb(Luxury Good),0,0,0,0.012,0,0,0,0,0,0,0
+Lb(Luxury Industry Good),0,0,0,0,0.001,0,0,0,0,0,0

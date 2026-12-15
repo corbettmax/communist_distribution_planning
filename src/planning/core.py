@@ -17,13 +17,29 @@ from .population import CitizenPopulation
 _INITIAL_LUXURY_REQUEST_RATE = 0.0
 _LUXURY_REQUEST_RATE_STEP = 0.000001 / 100
 _RESOURCE_FEASIBILITY_TOLERANCE = 1e-10
+_ALLOCATION_POLICIES = (
+    "joint",
+    "needs_first_standardized_luxury",
+    "needs_first_standardized_all_goods",
+)
 
 
 def full_matrix(production_df, demand_df, overcompletion):
     indices = list(demand_df["Name"])
 
-    for idx in indices:
-        production_df.insert(production_df.shape[1] - 1, idx, 0.0)
+    profile_columns = pd.DataFrame(
+        0.0,
+        index=production_df.index,
+        columns=indices,
+    )
+    production_df = pd.concat(
+        [
+            production_df.iloc[:, :-1],
+            profile_columns,
+            production_df.iloc[:, -1:],
+        ],
+        axis=1,
+    )
 
     for idx in indices:
         row = [0] * len(production_df.columns)
@@ -214,6 +230,36 @@ def _resource_slack(flat_allocation, worker_count, context):
     )
 
 
+def _maximum_feasible_scale(base_allocation, additional_demand, context):
+    base_allocation = np.asarray(base_allocation, dtype="double")
+    additional_demand = np.asarray(additional_demand, dtype="double")
+    if not np.any(additional_demand):
+        return 1.0
+
+    def is_feasible(scale):
+        allocation = base_allocation + scale * additional_demand
+        return np.all(
+            _resource_slack(
+                allocation.ravel(),
+                context["total_workers"],
+                context,
+            )
+            >= -_RESOURCE_FEASIBILITY_TOLERANCE
+        )
+
+    if is_feasible(1.0):
+        return 1.0
+
+    lower, upper = 0.0, 1.0
+    for _ in range(24):
+        candidate = (lower + upper) / 2
+        if is_feasible(candidate):
+            lower = candidate
+        else:
+            upper = candidate
+    return lower
+
+
 def plan_tick(
     production_df,
     population,
@@ -221,8 +267,15 @@ def plan_tick(
     io_coeff_functions,
     luxury_wants=None,
     luxury_request_rates=None,
+    allocation_policy="joint",
 ):
     """Plan a tick and return production, needs fulfillment, allocations, and utilities."""
+    if allocation_policy not in _ALLOCATION_POLICIES:
+        raise ValueError(
+            "allocation_policy must be one of {}".format(
+                ", ".join(_ALLOCATION_POLICIES)
+            )
+        )
     desired_wants = population.validate_luxury_wants(luxury_wants)
     profile_names = list(population.demand_vectors)
     if luxury_request_rates is None:
@@ -241,14 +294,53 @@ def plan_tick(
         [population.demand_vectors[name] for name in profile_names],
         dtype="double",
     )
-    wants_matrix = np.asarray(
+    requested_wants = np.asarray(
         [desired_wants[name] for name in profile_names],
         dtype="double",
     ) * np.asarray([request_rates[name] for name in profile_names])[:, None]
-    demand = needs + wants_matrix
-    n_profiles, n_goods = demand.shape
     counts = population.count_vector().astype(int)
     total_workers = population.total_count
+    if allocation_policy in (
+        "needs_first_standardized_luxury",
+        "needs_first_standardized_all_goods",
+    ):
+        weighted_caps = np.asarray(
+            [
+                population.luxury_max_wants[name] * population.counts[name]
+                for name in profile_names
+            ],
+            dtype="double",
+        )
+        standardized_bundle = weighted_caps.sum(axis=0) / total_workers
+        standardized_rate = float(
+            np.average(
+                [request_rates[name] for name in profile_names],
+                weights=counts,
+            )
+        )
+        standardized_requests = np.broadcast_to(
+            standardized_bundle * standardized_rate,
+            needs.shape,
+        )
+        profile_caps = np.asarray(
+            [population.luxury_max_wants[name] for name in profile_names],
+            dtype="double",
+        )
+        wants_matrix = np.minimum(standardized_requests, profile_caps)
+        if allocation_policy == "needs_first_standardized_all_goods":
+            weighted_needs = np.asarray(
+                [
+                    population.demand_vectors[name] * population.counts[name]
+                    for name in profile_names
+                ],
+                dtype="double",
+            )
+            standardized_needs = weighted_needs.sum(axis=0) / total_workers
+            needs = np.broadcast_to(standardized_needs, needs.shape)
+    else:
+        wants_matrix = requested_wants
+    demand = needs + wants_matrix
+    n_profiles, n_goods = demand.shape
 
     if ub is None:
         allocation = demand
@@ -274,28 +366,45 @@ def plan_tick(
             "production_df": production_df,
             "total_workers": total_workers,
         }
-        demand_feasible = np.all(
-            _resource_slack(demand.ravel(), total_workers, context)
-            >= -_RESOURCE_FEASIBILITY_TOLERANCE
-        )
-        if demand_feasible:
-            allocation = demand
+        if allocation_policy in (
+            "needs_first_standardized_luxury",
+            "needs_first_standardized_all_goods",
+        ):
+            needs_scale = _maximum_feasible_scale(
+                np.zeros_like(needs),
+                needs,
+                context,
+            )
+            needs_allocation = needs_scale * needs
+            luxury_scale = _maximum_feasible_scale(
+                needs_allocation,
+                wants_matrix,
+                context,
+            )
+            allocation = needs_allocation + luxury_scale * wants_matrix
         else:
-            lower, upper = 0.0, 1.0
-            for _ in range(24):
-                candidate = (lower + upper) / 2
-                if np.all(
-                    _resource_slack(
-                        (candidate * demand).ravel(),
-                        total_workers,
-                        context,
-                    )
-                    >= -_RESOURCE_FEASIBILITY_TOLERANCE
-                ):
-                    lower = candidate
-                else:
-                    upper = candidate
-            allocation = lower * demand
+            demand_feasible = np.all(
+                _resource_slack(demand.ravel(), total_workers, context)
+                >= -_RESOURCE_FEASIBILITY_TOLERANCE
+            )
+            if demand_feasible:
+                allocation = demand
+            else:
+                lower, upper = 0.0, 1.0
+                for _ in range(24):
+                    candidate = (lower + upper) / 2
+                    if np.all(
+                        _resource_slack(
+                            (candidate * demand).ravel(),
+                            total_workers,
+                            context,
+                        )
+                        >= -_RESOURCE_FEASIBILITY_TOLERANCE
+                    ):
+                        lower = candidate
+                    else:
+                        upper = candidate
+                allocation = lower * demand
 
     x, A, I, y = _solve_for_allocation(
         production_df,
@@ -358,6 +467,7 @@ def solve(
     io_coeff_functions,
     luxury_wants=None,
     luxury_request_rates=None,
+    allocation_policy="joint",
 ):
     result = plan_tick(
         production_df,
@@ -366,6 +476,7 @@ def solve(
         io_coeff_functions,
         luxury_wants,
         luxury_request_rates,
+        allocation_policy,
     )
     return result[:4]
 
