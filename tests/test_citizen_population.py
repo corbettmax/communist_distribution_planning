@@ -2,10 +2,12 @@ import math
 import os
 import tempfile
 import unittest
+import warnings
 
 import numpy as np
 import pandas as pd
 
+from planning.core import full_matrix
 from planning.population import CitizenPopulation
 from experiments.run_economy import (
     _advance_luxury_wants,
@@ -19,6 +21,29 @@ from experiments.run_economy import (
 
 
 class CitizenPopulationTests(unittest.TestCase):
+    def test_full_matrix_adds_many_profile_columns_without_fragmentation_warning(self):
+        names = ["profile {}".format(index) for index in range(120)]
+        production_df = pd.DataFrame([{"Type": "food", "Output": 0}])
+        demand_df = pd.DataFrame({"Name": names, "food": np.ones(len(names))})
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", pd.errors.PerformanceWarning)
+            matrix, result_df = full_matrix(production_df, demand_df, 1)
+
+        self.assertFalse(
+            any(
+                issubclass(warning.category, pd.errors.PerformanceWarning)
+                for warning in caught
+            )
+        )
+        self.assertEqual(
+            result_df.columns.tolist(),
+            ["Type"] + names + ["Output"],
+        )
+        self.assertEqual(result_df["Type"].tolist(), ["food"] + names)
+        self.assertTrue(np.allclose(result_df.loc[0, names].to_numpy(dtype=float), 1))
+        self.assertEqual(matrix.shape, (len(names) + 1, len(names) + 1))
+
     def test_stores_demand_vectors_with_their_counts(self):
         population = CitizenPopulation(
             goods=["food", "medicine"],
@@ -310,6 +335,133 @@ class CitizenPopulationTests(unittest.TestCase):
             received.loc["non-requester", "food"] / 0.1,
         )
         self.assertLessEqual(result[0][1], 0.021 + 1e-6)
+
+    def test_needs_first_policy_fulfills_needs_before_luxury_requests(self):
+        population = CitizenPopulation(
+            goods=["food"],
+            demand_vectors={"high luxury cap": [0.5], "low luxury cap": [0.5]},
+            counts={"high luxury cap": 1, "low luxury cap": 1},
+            luxury_max_wants={"high luxury cap": [1], "low luxury cap": [0.2]},
+        )
+        production_df = pd.DataFrame(
+            [
+                {"Type": "food", "food": 0, "Lb(food)": 0, "Output": 0},
+                {"Type": "Lb(food)", "food": 0.1, "Lb(food)": 0, "Output": 0},
+            ]
+        )
+
+        result = plan_tick(
+            production_df,
+            population,
+            ub=[10, 0.1],
+            io_coeff_functions=None,
+            luxury_request_rates={"high luxury cap": 1, "low luxury cap": 1},
+            allocation_policy="needs_first_standardized_luxury",
+        )
+
+        received = result[4].set_index("Name")
+        self.assertAlmostEqual(received.loc["high luxury cap", "food"], 0.5)
+        self.assertAlmostEqual(received.loc["low luxury cap", "food"], 0.5)
+
+    def test_needs_first_policy_standardizes_per_capita_luxury_requests(self):
+        population = CitizenPopulation(
+            goods=["food"],
+            demand_vectors={"first": [0.5], "second": [0.5]},
+            counts={"first": 1, "second": 1},
+            luxury_max_wants={"first": [0.6], "second": [0.6]},
+        )
+        production_df = pd.DataFrame(
+            [
+                {"Type": "food", "food": 0, "Lb(food)": 0, "Output": 0},
+                {"Type": "Lb(food)", "food": 0.1, "Lb(food)": 0, "Output": 0},
+            ]
+        )
+
+        result = plan_tick(
+            production_df,
+            population,
+            ub=[10, 0.12],
+            io_coeff_functions=None,
+            luxury_wants={
+                "first": [0.6],
+                "second": [0.1],
+            },
+            luxury_request_rates={"first": 1, "second": 1},
+            allocation_policy="needs_first_standardized_luxury",
+        )
+
+        adjusted_wants = result[6].set_index("Name")
+        received = result[4].set_index("Name")
+        self.assertAlmostEqual(adjusted_wants.loc["first", "food"], 0.6)
+        self.assertAlmostEqual(adjusted_wants.loc["second", "food"], 0.6)
+        self.assertAlmostEqual(received.loc["first", "food"], 0.6, places=5)
+        self.assertAlmostEqual(received.loc["second", "food"], 0.6, places=5)
+
+    def test_all_goods_policy_standardizes_per_capita_needs(self):
+        population = CitizenPopulation(
+            goods=["food"],
+            demand_vectors={"high need": [0.5], "low need": [0.1]},
+            counts={"high need": 1, "low need": 3},
+            luxury_max_wants={"high need": [0.2], "low need": [0.2]},
+        )
+        production_df = pd.DataFrame(
+            [
+                {"Type": "food", "food": 0, "Lb(food)": 0, "Output": 0},
+                {"Type": "Lb(food)", "food": 0.1, "Lb(food)": 0, "Output": 0},
+            ]
+        )
+
+        result = plan_tick(
+            production_df,
+            population,
+            ub=[10, 0.12],
+            io_coeff_functions=None,
+            luxury_request_rates={"high need": 0, "low need": 0},
+            allocation_policy="needs_first_standardized_all_goods",
+        )
+
+        received = result[4].set_index("Name")
+        standardized_need = (0.5 * 1 + 0.1 * 3) / 4
+        self.assertAlmostEqual(received.loc["high need", "food"], standardized_need)
+        self.assertAlmostEqual(received.loc["low need", "food"], standardized_need)
+
+    def test_needs_first_does_not_make_overstated_essential_claims_truthful(self):
+        production_df = pd.DataFrame(
+            [
+                {"Type": "food", "food": 0, "Lb(food)": 0, "Output": 0},
+                {"Type": "Lb(food)", "food": 0.1, "Lb(food)": 0, "Output": 0},
+            ]
+        )
+
+        def private_utility(reporter_claim):
+            population = CitizenPopulation(
+                goods=["food"],
+                demand_vectors={
+                    "reporter": [reporter_claim],
+                    "neighbor": [1],
+                },
+                counts={"reporter": 1, "neighbor": 1},
+                minimum_needs={"reporter": [1], "neighbor": [1]},
+                luxury_max_wants={"reporter": [0], "neighbor": [0]},
+                utility_values={"reporter": [1], "neighbor": [1]},
+            )
+            result = plan_tick(
+                production_df,
+                population,
+                ub=[10, 0.21],
+                io_coeff_functions=None,
+                allocation_policy="needs_first_standardized_luxury",
+            )
+            reporter_receipt = result[4].loc[
+                result[4]["Name"] == "reporter",
+                "food",
+            ].iloc[0]
+            return population.individual_utility("reporter", [reporter_receipt])
+
+        truthful_utility = private_utility(1)
+        inflated_utility = private_utility(1.2)
+
+        self.assertGreater(inflated_utility, truthful_utility)
 
     def test_luxury_good_is_made_from_separate_industry_good(self):
         production_df = pd.read_csv("data/village/production.csv")
